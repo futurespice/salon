@@ -1,9 +1,13 @@
 from aiogram import Router, F
 from aiogram.filters import Command
 from aiogram.types import Message, CallbackQuery
+from aiogram.fsm.context import FSMContext
 from datetime import datetime
 
+from bot.states import AddMasterStates
+
 from bot.database import Database
+from bot.utils.phone import format_phone
 from bot.keyboards.admin import (
     admin_menu_kb, requests_list_kb, request_actions_kb,
     select_master_position_kb, masters_list_kb,
@@ -25,8 +29,7 @@ async def admin_panel(message: Message, db: Database):
     salon = await db.get_salon_by_owner(message.from_user.id)
     masters = await db.get_salon_masters(salon_id, include_inactive=False)
 
-    registered = sum(1 for m in masters if m['telegram_id'])
-    total = len(masters)
+    active_count = len(masters)
 
     # Получаем количество ожидающих запросов
     pending_requests = await db.get_pending_requests(salon_id)
@@ -44,10 +47,10 @@ async def admin_panel(message: Message, db: Database):
 
     await message.answer(
         f"👔 *Админ-панель*\n\n"
-        f"🏢 Салон: {salon['name']}\n"
+        f"🏢 {salon['name']}\n"
         f"📍 {salon['address']}\n"
-        f"📞 {salon['phone']}\n\n"
-        f"👥 Мастеров: {registered}/{total} зарегистрировано\n"
+        f"📞 {format_phone(salon['phone'])}\n\n"
+        f"👥 Мастеров: {active_count}\n"
         f"📨 Новых запросов: {pending_count}\n"
         f"⏳ Записей на подтверждение: {pending_bookings}\n\n"
         f"Выберите действие:",
@@ -203,7 +206,7 @@ async def view_booking_detail(callback: CallbackQuery, db: Database):
     text = f"📋 *Запись #{booking['id']}*\n\n"
     text += f"🏢 Салон: {booking['salon_name']}\n"
     text += f"👤 Клиент: {booking['client_name']}\n"
-    text += f"📱 Телефон: {booking['client_phone']}\n"
+    text += f"📱 Телефон: {format_phone(booking['client_phone'])}\n"
     text += f"💇 Услуга: {booking['service_name']}\n"
     text += f"💰 Стоимость: {int(booking['price'])} сом\n"
     text += f"👨‍💼 Мастер: {booking['master_name']}\n"
@@ -405,8 +408,7 @@ async def view_request_detail(callback: CallbackQuery, db: Database):
 
     text = f"📋 *Запрос на регистрацию*\n\n"
     text += f"👤 Имя: {request['full_name']}\n"
-    text += f"📱 Телефон: {request['phone']}\n"
-    text += f"🆔 Telegram ID: {request['telegram_id']}\n"
+    text += f"📱 Телефон: {format_phone(request['phone'])}\n"
     text += f"📅 Дата запроса: {request['created_at'][:16]}\n\n"
     text += "Что делать с этим запросом?"
 
@@ -422,26 +424,33 @@ async def view_request_detail(callback: CallbackQuery, db: Database):
 async def approve_request(callback: CallbackQuery, db: Database):
     """Одобрение запроса - выбор должности"""
     request_id = int(callback.data.split("_")[2])
-    salon_id = await db.is_salon_owner(callback.from_user.id)
+    salon_ids = await db.get_owner_salon_ids(callback.from_user.id)
 
-    if not salon_id:
+    if not salon_ids:
         await callback.answer("⛔ Нет доступа", show_alert=True)
         return
 
-    # Получаем мастеров без telegram_id
-    masters = await db.get_masters_without_telegram(salon_id)
+    # Получаем мастеров без telegram_id из ВСЕХ салонов владельца
+    all_masters = []
+    for sid in salon_ids:
+        masters = await db.get_masters_without_telegram(sid)
+        all_masters.extend(masters)
 
-    if not masters:
+    if not all_masters:
         await callback.answer(
-            "❌ Нет свободных должностей для мастеров.\n"
-            "Сначала добавьте должности в базу данных.",
+            "❌ Нет свободных должностей. Сначала добавьте должность через админ-панель.",
             show_alert=True
         )
         return
 
+    request = await db.get_registration_request(request_id)
+    req_name = request['full_name'] if request else '?'
+
     await callback.message.edit_text(
-        "Выберите должность для нового мастера:",
-        reply_markup=select_master_position_kb(masters, request_id)
+        f"👤 *{req_name}*\n\n"
+        f"⚠️ Выберите должность, на которую назначить этого мастера:",
+        parse_mode="Markdown",
+        reply_markup=select_master_position_kb(all_masters, request_id)
     )
     await callback.answer()
 
@@ -453,14 +462,27 @@ async def assign_master_position(callback: CallbackQuery, db: Database):
     request_id = int(parts[2])
     master_id = int(parts[3])
 
-    salon_id = await db.is_salon_owner(callback.from_user.id)
+    salon_ids = await db.get_owner_salon_ids(callback.from_user.id)
 
-    if not salon_id:
+    if not salon_ids:
         await callback.answer("⛔ Нет доступа", show_alert=True)
         return
 
+    # Определяем salon_id мастера
+    master = await db.get_master(master_id)
+    if not master:
+        await callback.answer("❌ Мастер не найден", show_alert=True)
+        return
+
+    salon_id = master['salon_id']
+
     # Одобряем запрос
-    success = await db.approve_registration_request(request_id, master_id, salon_id)
+    try:
+        success = await db.approve_registration_request(request_id, master_id, salon_id)
+    except Exception as e:
+        print(f"Error approving request: {e}")
+        await callback.answer(f"❌ Ошибка: {e}", show_alert=True)
+        return
 
     if not success:
         await callback.answer("❌ Ошибка при одобрении запроса", show_alert=True)
@@ -608,8 +630,7 @@ async def back_to_admin(callback: CallbackQuery, db: Database):
     salon = await db.get_salon_by_owner(callback.from_user.id)
     masters = await db.get_salon_masters(salon_id)
 
-    registered = sum(1 for m in masters if m['telegram_id'])
-    total = len(masters)
+    active_count = len(masters)
 
     pending_requests = await db.get_pending_requests(salon_id)
     pending_count = len(pending_requests)
@@ -625,8 +646,8 @@ async def back_to_admin(callback: CallbackQuery, db: Database):
 
     await callback.message.edit_text(
         f"👔 *Админ-панель*\n\n"
-        f"🏢 Салон: {salon['name']}\n"
-        f"👥 Мастеров: {registered}/{total} зарегистрировано\n"
+        f"🏢 {salon['name']}\n"
+        f"👥 Мастеров: {active_count}\n"
         f"📨 Новых запросов: {pending_count}\n"
         f"⏳ Записей на подтверждение: {pending_bookings}\n\n"
         f"Выберите действие:",
@@ -634,3 +655,99 @@ async def back_to_admin(callback: CallbackQuery, db: Database):
         reply_markup=admin_menu_kb()
     )
     await callback.answer()
+
+
+# ============ ДОБАВЛЕНИЕ МАСТЕРА ============
+
+@router.callback_query(F.data == "admin_add_master")
+async def add_master_start(callback: CallbackQuery, state: FSMContext, db: Database):
+    """Начало добавления мастера"""
+    salon_id = await db.is_salon_owner(callback.from_user.id)
+
+    if not salon_id:
+        await callback.answer("⛔ Нет доступа", show_alert=True)
+        return
+
+    await state.update_data(salon_id=salon_id)
+    await callback.message.edit_text(
+        "➕ *Добавление нового мастера*\n\n"
+        "Введите имя мастера:",
+        parse_mode="Markdown"
+    )
+    await state.set_state(AddMasterStates.entering_name)
+    await callback.answer()
+
+
+@router.message(AddMasterStates.entering_name)
+async def add_master_name(message: Message, state: FSMContext):
+    """Ввод имени мастера"""
+    name = message.text.strip()
+    if len(name) < 2:
+        await message.answer("❌ Имя слишком короткое. Попробуйте ещё раз:")
+        return
+
+    await state.update_data(master_name=name)
+    await message.answer(
+        f"👤 Имя: {name}\n\n"
+        "Введите специализацию мастера\n"
+        "(например: Парикмахер, Маникюр, Визажист):"
+    )
+    await state.set_state(AddMasterStates.entering_specialization)
+
+
+@router.message(AddMasterStates.entering_specialization)
+async def add_master_specialization(message: Message, state: FSMContext):
+    """Ввод специализации"""
+    spec = message.text.strip()
+    if len(spec) < 2:
+        await message.answer("❌ Слишком короткое значение. Попробуйте ещё раз:")
+        return
+
+    await state.update_data(master_spec=spec)
+    await message.answer(
+        "Введите график работы в формате:\n"
+        "09:00-18:00\n\n"
+        "Или нажмите /skip для стандартного графика (09:00-18:00)"
+    )
+    await state.set_state(AddMasterStates.entering_work_hours)
+
+
+@router.message(AddMasterStates.entering_work_hours)
+async def add_master_hours(message: Message, state: FSMContext, db: Database):
+    """Ввод рабочего графика и создание мастера"""
+    text = message.text.strip()
+
+    work_start = '09:00'
+    work_end = '18:00'
+
+    if text != '/skip':
+        parts = text.split('-')
+        if len(parts) != 2:
+            await message.answer("❌ Неверный формат. Введите как 09:00-18:00 или /skip:")
+            return
+        work_start = parts[0].strip()
+        work_end = parts[1].strip()
+
+        # Простая валидация
+        for t in [work_start, work_end]:
+            if len(t) != 5 or t[2] != ':':
+                await message.answer("❌ Неверный формат времени. Введите как 09:00-18:00:")
+                return
+
+    data = await state.get_data()
+    master_id = await db.add_master(
+        salon_id=data['salon_id'],
+        name=data['master_name'],
+        specialization=data['master_spec'],
+        work_start=work_start,
+        work_end=work_end
+    )
+
+    await message.answer(
+        f"✅ Мастер добавлен!\n\n"
+        f"👤 {data['master_name']}\n"
+        f"💼 {data['master_spec']}\n"
+        f"🕐 {work_start} - {work_end}\n\n"
+        f"Мастер появится в списке после того, как зарегистрируется через /register"
+    )
+    await state.clear()

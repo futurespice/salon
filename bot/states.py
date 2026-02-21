@@ -7,12 +7,19 @@ class BookingStates(StatesGroup):
     choosing_master = State()
     choosing_date = State()
     choosing_time = State()
+    entering_name = State()
     entering_phone = State()
     confirming = State()
 
 class MasterStates(StatesGroup):
     """Состояния для мастера"""
     viewing_calendar = State()
+
+class AddMasterStates(StatesGroup):
+    """Состояния для добавления нового мастера"""
+    entering_name = State()
+    entering_specialization = State()
+    entering_work_hours = State()
 
 class RegistrationStates(StatesGroup):
     """Состояния для регистрации мастера"""

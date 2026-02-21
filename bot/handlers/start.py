@@ -24,10 +24,7 @@ async def cmd_start(message: Message, state: FSMContext, db: Database):
     if is_master:
         await message.answer(
             f"👋 Здравствуйте, мастер!\n\n"
-            f"Доступные команды:\n"
-            f"/today - Записи на сегодня\n"
-            f"/calendar - Календарь записей\n"
-            f"/help - Помощь",
+            f"Используйте меню ниже для управления записями.",
             reply_markup=master_menu_kb()
         )
     elif is_owner:

@@ -3,14 +3,16 @@ import sys
 from pathlib import Path
 
 # Добавляем корневую директорию в путь
-sys.path.insert(0, str(Path(__file__).parent))
+BASE_DIR = Path(__file__).parent
+sys.path.insert(0, str(BASE_DIR))
 
 import aiosqlite
 
 
 async def update_owner_telegram_id():
     """Обновление telegram_id владельцев салонов"""
-    db_path = "beauty_bot.db"
+    # Используем абсолютный путь к БД
+    db_path = str(BASE_DIR / "beauty_bot.db")
 
     async with aiosqlite.connect(db_path) as db:
         db.row_factory = aiosqlite.Row

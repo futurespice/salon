@@ -1,16 +1,21 @@
 import os
 from dataclasses import dataclass
 from typing import List
+from pathlib import Path
 from dotenv import load_dotenv
 
 load_dotenv()
+
+# Абсолютный путь к корню проекта
+BASE_DIR = Path(__file__).resolve().parent.parent
+DB_PATH = BASE_DIR / "beauty_bot.db"
 
 
 @dataclass
 class Config:
     bot_token: str
     admin_ids: List[int]
-    database_path: str = "beauty_bot.db"
+    database_path: str = str(DB_PATH)
 
     # Настройки напоминаний
     reminder_hours_before: int = 24  # За сколько часов напоминать

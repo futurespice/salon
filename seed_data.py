@@ -3,7 +3,8 @@ import sys
 from pathlib import Path
 
 # Добавляем корневую директорию в путь
-sys.path.insert(0, str(Path(__file__).parent))
+BASE_DIR = Path(__file__).parent
+sys.path.insert(0, str(BASE_DIR))
 
 from bot.database import Database
 from datetime import datetime, timedelta
@@ -11,7 +12,8 @@ from datetime import datetime, timedelta
 
 async def seed_database():
     """Заполнение БД для 2-3 салонов БЕЗ telegram_id"""
-    db_path = "beauty_bot.db"
+    # Используем абсолютный путь к БД
+    db_path = str(BASE_DIR / "beauty_bot.db")
 
     # Инициализируем БД (создаем таблицы)
     print("🔄 Инициализация структуры базы данных...")

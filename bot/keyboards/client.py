@@ -42,8 +42,8 @@ def masters_kb(masters: list) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     for master in masters:
         kb.button(
-            text=f"👤 {master['name']} - {master['specialization']}",
-            callback_data=f"master_{master['id']}"
+            text=f"👤 {master['name']}",
+            callback_data=f"pick_master_{master['id']}"
         )
     kb.button(text="◀️ Назад", callback_data="back_to_services")
     kb.adjust(1)

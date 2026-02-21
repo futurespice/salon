@@ -145,6 +145,13 @@ class Database:
                 ON bookings(status)
             """)
 
+            # Уникальный индекс для предотвращения двойных записей
+            await db.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_bookings_unique_slot 
+                ON bookings(master_id, booking_datetime)
+                WHERE status NOT IN ('cancelled', 'rejected')
+            """)
+
             await db.execute("""
                 CREATE INDEX IF NOT EXISTS idx_masters_telegram 
                 ON masters(telegram_id)
@@ -342,6 +349,17 @@ class Database:
                 rows = await cursor.fetchall()
                 return [dict(row) for row in rows]
 
+    async def add_master(self, salon_id: int, name: str, specialization: str,
+                         work_start: str = '09:00', work_end: str = '18:00') -> int:
+        """Добавить нового мастера в салон"""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute("""
+                INSERT INTO masters (salon_id, name, specialization, work_start, work_end)
+                VALUES (?, ?, ?, ?, ?)
+            """, (salon_id, name, specialization, work_start, work_end))
+            await db.commit()
+            return cursor.lastrowid
+
     async def get_masters_without_telegram(self, salon_id: int) -> List[Dict]:
         """Получить мастеров без привязанного Telegram"""
         async with aiosqlite.connect(self.db_path) as db:
@@ -356,24 +374,27 @@ class Database:
 
     # ============ ЗАПИСИ ============
 
-    async def create_booking(self, booking_data: Dict) -> int:
+    async def create_booking(self, booking_data: Dict) -> Optional[int]:
         async with aiosqlite.connect(self.db_path) as db:
-            cursor = await db.execute("""
-                INSERT INTO bookings 
-                (client_telegram_id, client_name, client_phone, master_id, 
-                 service_id, booking_datetime, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (
-                booking_data['client_telegram_id'],
-                booking_data['client_name'],
-                booking_data['client_phone'],
-                booking_data['master_id'],
-                booking_data['service_id'],
-                booking_data['booking_datetime'],
-                'pending'
-            ))
-            await db.commit()
-            return cursor.lastrowid
+            try:
+                cursor = await db.execute("""
+                    INSERT INTO bookings 
+                    (client_telegram_id, client_name, client_phone, master_id, 
+                     service_id, booking_datetime, status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    booking_data['client_telegram_id'],
+                    booking_data['client_name'],
+                    booking_data['client_phone'],
+                    booking_data['master_id'],
+                    booking_data['service_id'],
+                    booking_data['booking_datetime'],
+                    'pending'
+                ))
+                await db.commit()
+                return cursor.lastrowid
+            except aiosqlite.IntegrityError:
+                return None
 
     async def get_client_bookings(self, telegram_id: int) -> List[Dict]:
         async with aiosqlite.connect(self.db_path) as db:
@@ -388,6 +409,23 @@ class Database:
                 WHERE b.client_telegram_id = ? 
                 AND b.status NOT IN ('cancelled', 'completed')
                 AND b.booking_datetime >= datetime('now')
+                ORDER BY b.booking_datetime ASC
+            """, (telegram_id,)) as cursor:
+                rows = await cursor.fetchall()
+                return [dict(row) for row in rows]
+
+    async def get_master_upcoming_bookings(self, telegram_id: int) -> List[Dict]:
+        """Получить все предстоящие записи мастера"""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("""
+                SELECT b.*, s.name as service_name, s.duration, s.price
+                FROM bookings b
+                JOIN masters m ON b.master_id = m.id
+                JOIN services s ON b.service_id = s.id
+                WHERE m.telegram_id = ?
+                AND b.booking_datetime >= datetime('now')
+                AND b.status NOT IN ('cancelled', 'completed')
                 ORDER BY b.booking_datetime ASC
             """, (telegram_id,)) as cursor:
                 rows = await cursor.fetchall()
@@ -561,6 +599,18 @@ class Database:
                 return True
             except:
                 return False
+
+    async def get_client_saved_data(self, telegram_id: int) -> Optional[Dict]:
+        """Получить сохранённые имя и телефон клиента из последней записи"""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                    "SELECT client_name, client_phone FROM bookings WHERE client_telegram_id = ? ORDER BY created_at DESC LIMIT 1",
+                    (telegram_id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+                if row:
+                    return {'name': row[0], 'phone': row[1]}
+                return None
 
     async def get_owner_salon_ids(self, telegram_id: int) -> List[int]:
         """Получить список всех салонов, которыми владеет пользователь"""

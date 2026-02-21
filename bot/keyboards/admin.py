@@ -119,6 +119,7 @@ def masters_list_kb(masters: list) -> InlineKeyboardMarkup:
             text=f"{status} {master['name']}",
             callback_data=f"admin_master_{master['id']}"
         )
+    kb.button(text="➕ Добавить мастера", callback_data="admin_add_master")
     kb.button(text="◀️ Назад", callback_data="admin_back")
     kb.adjust(1)
     return kb.as_markup()

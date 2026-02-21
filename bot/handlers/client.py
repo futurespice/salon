@@ -1,5 +1,5 @@
 from aiogram import Router, F
-from aiogram.types import Message, CallbackQuery
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.fsm.context import FSMContext
 from datetime import datetime
 
@@ -9,6 +9,7 @@ from bot.keyboards.client import (
     masters_kb, dates_kb, time_slots_kb, my_bookings_kb, booking_detail_kb
 )
 from bot.database import Database
+from bot.utils.phone import format_phone, normalize_phone
 
 router = Router()
 
@@ -77,10 +78,10 @@ async def choose_service(callback: CallbackQuery, state: FSMContext, db: Databas
     await callback.answer()
 
 
-@router.callback_query(F.data.startswith("master_"))
+@router.callback_query(F.data.startswith("pick_master_"))
 async def choose_master(callback: CallbackQuery, state: FSMContext):
     """Выбор мастера"""
-    master_id = int(callback.data.split("_")[1])
+    master_id = int(callback.data.split("_")[2])
     await state.update_data(master_id=master_id)
 
     await callback.message.edit_text(
@@ -126,42 +127,106 @@ async def choose_date(callback: CallbackQuery, state: FSMContext, db: Database):
 
 
 @router.callback_query(F.data.startswith("time_"))
-async def choose_time(callback: CallbackQuery, state: FSMContext):
-    """Выбор времени"""
+async def choose_time(callback: CallbackQuery, state: FSMContext, db: Database):
+    """Выбор времени — переходим к вводу имени"""
     parts = callback.data.split("_")
     date = parts[1]
     time = parts[2]
 
     await state.update_data(time=time)
 
-    await callback.message.edit_text(
-        "📱 Введите ваш номер телефона в формате:\n+996XXXXXXXXX"
+    # Проверяем, есть ли сохранённые данные клиента
+    saved = await db.get_client_saved_data(callback.from_user.id)
+
+    if saved:
+        await callback.message.edit_text(
+            f"Ваши данные с прошлой записи:\n"
+            f"👤 {saved['name']}\n"
+            f"📱 {format_phone(saved['phone'])}\n\n"
+            f"Использовать эти данные?",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="✅ Да, записаться", callback_data="use_saved_data")],
+                [InlineKeyboardButton(text="✏️ Ввести заново", callback_data="enter_new_data")]
+            ])
+        )
+        await state.update_data(saved_name=saved['name'], saved_phone=saved['phone'])
+    else:
+        await callback.message.edit_text("👤 Введите ваше имя:")
+        await state.set_state(BookingStates.entering_name)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "use_saved_data")
+async def use_saved_data(callback: CallbackQuery, state: FSMContext, db: Database):
+    """Использовать сохранённые данные"""
+    data = await state.get_data()
+    name = data.get('saved_name')
+    phone = data.get('saved_phone')
+
+    if not name or not phone:
+        await callback.answer("Ошибка, введите данные заново", show_alert=True)
+        await callback.message.edit_text("👤 Введите ваше имя:")
+        await state.set_state(BookingStates.entering_name)
+        return
+
+    await _create_booking(callback.message, callback.from_user.id, name, phone, state, db)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "enter_new_data")
+async def enter_new_data(callback: CallbackQuery, state: FSMContext):
+    """Ввести данные заново"""
+    await callback.message.edit_text("👤 Введите ваше имя:")
+    await state.set_state(BookingStates.entering_name)
+    await callback.answer()
+
+
+@router.message(BookingStates.entering_name)
+async def enter_name(message: Message, state: FSMContext):
+    """Ввод имени клиента"""
+    name = message.text.strip()
+    if len(name) < 2:
+        await message.answer("❌ Имя слишком короткое. Введите ваше имя:")
+        return
+
+    await state.update_data(client_name=name)
+    await message.answer(
+        f"👤 {name}\n\n"
+        f"📱 Введите номер телефона:\n"
+        f"Например: 0555 123 456"
     )
     await state.set_state(BookingStates.entering_phone)
-    await callback.answer()
 
 
 @router.message(BookingStates.entering_phone)
 async def enter_phone(message: Message, state: FSMContext, db: Database):
     """Ввод телефона и создание записи"""
-    phone = message.text.strip()
+    phone_raw = message.text.strip()
+    phone = normalize_phone(phone_raw)
 
-    # Простая валидация
-    if not phone.startswith('+996') or len(phone) != 13:
-        await message.answer("❌ Неверный формат. Введите номер в формате: +996XXXXXXXXX")
+    if not phone:
+        await message.answer(
+            "❌ Неверный номер.\n"
+            "Введите в любом формате:\n"
+            "0555 123 456 или 555123456 или +996555123456"
+        )
         return
 
-    await state.update_data(phone=phone)
+    data = await state.get_data()
+    client_name = data.get('client_name', message.from_user.full_name)
+
+    await _create_booking(message, message.from_user.id, client_name, phone, state, db)
+
+
+async def _create_booking(message: Message, user_id: int, client_name: str, phone: str, state: FSMContext, db: Database):
+    """Общая функция создания записи"""
     data = await state.get_data()
 
-    # Формируем datetime
     booking_datetime = f"{data['date']} {data['time']}:00"
 
-    # Получаем информацию для подтверждения
     service = await db.get_service(data['service_id'])
     master = await db.get_master(data['master_id'])
 
-    # Финальная проверка доступности слота
     is_available = await db.is_slot_available(
         data['master_id'],
         booking_datetime,
@@ -177,56 +242,60 @@ async def enter_phone(message: Message, state: FSMContext, db: Database):
         await state.clear()
         return
 
-    # Сохраняем в БД
     booking_id = await db.create_booking({
-        'client_telegram_id': message.from_user.id,
-        'client_name': message.from_user.full_name,
+        'client_telegram_id': user_id,
+        'client_name': client_name,
         'client_phone': phone,
         'master_id': data['master_id'],
         'service_id': data['service_id'],
         'booking_datetime': booking_datetime
     })
 
+    if not booking_id:
+        await message.answer(
+            "😔 К сожалению, кто-то успел занять это время раньше вас.\n"
+            "Пожалуйста, выберите другое время.",
+            reply_markup=main_menu_kb()
+        )
+        await state.clear()
+        return
+
     await message.answer(
-        f"✅ *Запись успешно создана!*\n\n"
-        f"📅 Дата: {data['date']}\n"
-        f"🕐 Время: {data['time']}\n"
-        f"💇 Услуга: {service['name']}\n"
-        f"👤 Мастер: {master['name']}\n"
-        f"⏱ Длительность: {service['duration']} мин\n"
-        f"💰 Стоимость: {int(service['price'])} сом\n"
-        f"📱 Телефон: {phone}\n\n"
-        f"_Запись #{booking_id}_\n"
-        f"Ожидайте подтверждения.",
+        f"✅ *Запись создана!*\n\n"
+        f"📅 {data['date']} в {data['time']}\n"
+        f"💇 {service['name']} ({service['duration']} мин)\n"
+        f"💰 {int(service['price'])} сом\n"
+        f"👤 {client_name}\n"
+        f"📱 {format_phone(phone)}\n\n"
+        f"*Ваш мастер: {master['name']}*\n"
+        f"💼 {master['specialization']}\n"
+        f"🕐 График: {master['work_start']} - {master['work_end']}\n\n"
+        f"_Запись #{booking_id} — ожидайте подтверждения_",
         parse_mode="Markdown",
         reply_markup=main_menu_kb()
     )
 
-    # Уведомляем мастера ТОЛЬКО если у него есть telegram_id
     if master['telegram_id']:
         try:
             await message.bot.send_message(
                 master['telegram_id'],
                 f"🔔 *Новая запись!*\n\n"
-                f"👤 Клиент: {message.from_user.full_name}\n"
-                f"📱 Телефон: {phone}\n"
-                f"💇 Услуга: {service['name']}\n"
-                f"🕐 Время: {data['date']} {data['time']}\n"
-                f"⏱ Длительность: {service['duration']} мин\n\n"
-                f"Используйте /manage {booking_id} для управления записью",
+                f"👤 {client_name}\n"
+                f"📱 {format_phone(phone)}\n"
+                f"💇 {service['name']}\n"
+                f"🕐 {data['date']} {data['time']}\n"
+                f"⏱ {service['duration']} мин",
                 parse_mode="Markdown"
             )
         except Exception as e:
             print(f"Failed to notify master: {e}")
-    else:
-        print(f"Master {master['name']} has no telegram_id, skipping notification")
 
     await state.clear()
 
 
 @router.message(F.text == "📋 Мои записи")
 async def my_bookings(message: Message, db: Database):
-    """Просмотр записей"""
+    """Просмотр записей клиента"""
     bookings = await db.get_client_bookings(message.from_user.id)
 
     if not bookings:
@@ -264,7 +333,7 @@ async def view_booking_detail(callback: CallbackQuery, db: Database):
     text += f"🕐 Время: {booking['booking_datetime']}\n"
     text += f"💇 Услуга: {booking['service_name']}\n"
     text += f"👤 Мастер: {booking['master_name']}\n"
-    text += f"📱 Телефон: {booking['client_phone']}\n"
+    text += f"📱 Телефон: {format_phone(booking['client_phone'])}\n"
     text += f"📊 Статус: {booking['status']}\n"
 
     await callback.message.edit_text(
@@ -354,8 +423,7 @@ async def back_to_services(callback: CallbackQuery, state: FSMContext, db: Datab
 async def back_to_masters(callback: CallbackQuery, state: FSMContext, db: Database):
     data = await state.get_data()
     all_masters = await db.get_masters_by_salon(data['salon_id'])
-    registered_masters = [m for m in all_masters if m['telegram_id']]
-    await callback.message.edit_text("Выберите мастера:", reply_markup=masters_kb(registered_masters))
+    await callback.message.edit_text("Выберите мастера:", reply_markup=masters_kb(all_masters))
     await state.set_state(BookingStates.choosing_master)
     await callback.answer()
 
